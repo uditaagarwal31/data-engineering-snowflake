@@ -1,0 +1,1039 @@
+alter user UDITAAGARWAL set default_role = 'SYSADMIN';
+alter user UDITAAGARWAL set default_warehouse = 'COMPUTE_WH';
+alter user UDITAAGARWAL set default_namespace = 'UTIL_DB.PUBLIC';
+
+use role SYSADMIN;
+
+create database AGS_GAME_AUDIENCE;
+drop schema AGS_GAME_AUDIENCE.public;
+create schema AGS_GAME_AUDIENCE.RAW;
+
+create table GAME_LOGS (
+    RAW_LOG VARIANT
+)
+
+-- create an external stage Amazon S3 called uni_kishore
+list @uni_kishore/kickoff;
+
+-- create a file format
+create file format FF_JSON_LOGS
+type = JSON
+strip_outer_array = true;
+
+-- explore the file before loading it to check if file format working correctly 
+select $1
+from @uni_kishore/kickoff
+(file_format => FF_JSON_LOGS);
+
+-- load file into table
+copy into ags_game_audience.raw.game_logs
+from @uni_kishore/kickoff
+file_format = (format_name = FF_JSON_LOGS)
+
+-- JSON parsing in select statement separating each attribute into its own column 
+select RAW_LOG:agent::text as AGENT,
+RAW_LOG:datetime_iso8601::TIMESTAMP as DATETIME_ISO8601,
+RAW_LOG:user_event::text as USER_EVENT,
+RAW_LOG:user_login::text as USER_LOGIN,
+*
+from game_logs;
+
+-- create view called logs
+create view logs as(
+    select RAW_LOG:agent::text as AGENT,
+    RAW_LOG:datetime_iso8601::TIMESTAMP as DATETIME_ISO8601,
+    RAW_LOG:user_event::text as USER_EVENT,
+    RAW_LOG:user_login::text as USER_LOGIN,
+    *
+    from game_logs
+);
+
+select * from logs;
+
+select current_timestamp();
+
+--what time zone is your account(and/or session) currently set to? Is it -0700?
+select current_timestamp();
+
+--worksheets are sometimes called sessions -- we'll be changing the worksheet time zone
+alter session set timezone = 'UTC';
+select current_timestamp();
+
+--how did the time differ after changing the time zone for the worksheet?
+alter session set timezone = 'Africa/Nairobi';
+select current_timestamp();
+
+alter session set timezone = 'Pacific/Funafuti';
+select current_timestamp();
+
+alter session set timezone = 'Asia/Shanghai';
+select current_timestamp();
+
+--show the account parameter called timezone
+show parameters like 'timezone';
+
+-- see other files in the stage
+list @uni_kishore;
+
+-- explore updated feed file with ip address
+select $1
+from @uni_kishore/updated_feed
+(file_format => FF_JSON_LOGS);
+
+select * from game_logs;
+
+-- load file with ip_address into table
+copy into ags_game_audience.raw.game_logs
+from @uni_kishore/updated_feed
+file_format = (format_name = FF_JSON_LOGS)
+
+-- update game_logs to incorporate ip_address
+select RAW_LOG:ip_address::text as IP_ADDRESS,
+RAW_LOG:datetime_iso8601::TIMESTAMP as DATETIME_ISO8601,
+RAW_LOG:user_event::text as USER_EVENT,
+RAW_LOG:user_login::text as USER_LOGIN,
+*
+from game_logs;
+
+-- first set of records we loaded includes agent field but 2nd set of records have empty agent value
+select * from logs;
+
+-- first set of records didn't include IP_ADDRESS but 2nd set of records have IP_ADDRESS
+select * from game_logs;
+
+--looking for empty AGENT column
+select * 
+from ags_game_audience.raw.LOGS
+where agent is null;
+
+--looking for non-empty IP_ADDRESS column
+select 
+RAW_LOG:ip_address::text as IP_ADDRESS
+,*
+from ags_game_audience.raw.LOGS
+where RAW_LOG:ip_address::text is not null;
+
+select * from logs;
+
+-- remove agents column from logs view & add ip address
+create or replace view logs as(
+    select RAW_LOG:ip_address::text as IP_ADDRESS,
+    RAW_LOG:datetime_iso8601::TIMESTAMP as DATETIME_ISO8601,
+    RAW_LOG:user_event::text as USER_EVENT,
+    RAW_LOG:user_login::text as USER_LOGIN,
+    *
+    from game_logs
+    where IP_ADDRESS is not null
+);
+
+-- remove rows from view which don't contain ip address 
+select * from logs 
+where IP_ADDRESS is not null;
+
+-- (YYYY-MM-DDTHH:MI:SS) ==> 2022-10-1007:22:00
+
+select * from logs
+where user_login ilike '%prajina';
+
+select * from logs;
+
+select parse_ip('100.41.16.160','inet');
+
+select parse_ip('100.41.16.160','inet'):family;
+
+select parse_ip('100.41.16.160','inet'):host;
+
+create schema AGS_GAME_AUDIENCE.ENHANCED;
+
+--Look up Kishore and Prajina's Time Zone in the IPInfo share using his headset's IP Address with the PARSE_IP function.
+select start_ip, end_ip, start_ip_int, end_ip_int, city, region, country, timezone
+from IPINFO_GEOLOC.demo.location
+where parse_ip('100.41.16.160', 'inet'):ipv4 --Kishore's Headset's IP Address
+BETWEEN start_ip_int AND end_ip_int;
+
+--Join the log and location tables to add time zone to each row using the PARSE_IP function.
+select logs.*
+       , loc.city
+       , loc.region
+       , loc.country
+       , loc.timezone
+from AGS_GAME_AUDIENCE.RAW.LOGS logs
+join IPINFO_GEOLOC.demo.location loc
+where parse_ip(logs.ip_address, 'inet'):ipv4 
+BETWEEN start_ip_int AND end_ip_int;
+
+--Use two functions supplied by IPShare to help with an efficient IP Lookup Process
+SELECT logs.ip_address
+, logs.user_login
+, logs.user_event
+, logs.datetime_iso8601
+, city
+, region
+, country
+, timezone
+, CONVERT_TIMEZONE('UTC', timezone, logs.datetime_iso8601) as game_event_ltz
+, dayname(logs.datetime_iso8601) as DOW_NAME
+from AGS_GAME_AUDIENCE.RAW.LOGS logs
+JOIN IPINFO_GEOLOC.demo.location loc 
+ON IPINFO_GEOLOC.public.TO_JOIN_KEY(logs.ip_address) = loc.join_key
+AND IPINFO_GEOLOC.public.TO_INT(logs.ip_address) 
+BETWEEN start_ip_int AND end_ip_int;
+
+-- assigning a time of day
+--a Look Up table to convert from hour number to "time of day name"
+create table ags_game_audience.raw.time_of_day_lu
+(  hour number
+   ,tod_name varchar(25)
+);
+
+--insert statement to add all 24 rows to the table
+insert into time_of_day_lu
+values
+(6,'Early morning'),
+(7,'Early morning'),
+(8,'Early morning'),
+(9,'Mid-morning'),
+(10,'Mid-morning'),
+(11,'Late morning'),
+(12,'Late morning'),
+(13,'Early afternoon'),
+(14,'Early afternoon'),
+(15,'Mid-afternoon'),
+(16,'Mid-afternoon'),
+(17,'Late afternoon'),
+(18,'Late afternoon'),
+(19,'Early evening'),
+(20,'Early evening'),
+(21,'Late evening'),
+(22,'Late evening'),
+(23,'Late evening'),
+(0,'Late at night'),
+(1,'Late at night'),
+(2,'Late at night'),
+(3,'Toward morning'),
+(4,'Toward morning'),
+(5,'Toward morning');
+
+
+--Check your table to see if you loaded it properly
+select tod_name, listagg(hour,',') 
+from time_of_day_lu
+group by tod_name;
+
+-- join current selection with new time of day table & use it to get time of day name in result
+SELECT logs.ip_address
+, logs.user_login as gamer_name
+, logs.user_event as game_event_name
+, logs.datetime_iso8601 as game_event_utc
+, city
+, region
+, country
+, timezone as gamer_ltz_name
+, CONVERT_TIMEZONE('UTC', timezone, logs.datetime_iso8601) as game_event_ltz
+, dayname(game_event_ltz) as DOW_NAME,
+TOD_NAME
+from AGS_GAME_AUDIENCE.RAW.LOGS logs
+JOIN IPINFO_GEOLOC.demo.location loc 
+ON IPINFO_GEOLOC.public.TO_JOIN_KEY(logs.ip_address) = loc.join_key
+AND IPINFO_GEOLOC.public.TO_INT(logs.ip_address) 
+BETWEEN start_ip_int AND end_ip_int
+join time_of_day_lu
+ON DATE_PART(HOUR, logs.datetime_iso8601) = time_of_day_lu.hour;
+
+create or replace table ags_game_audience.enhanced.logs_enhanced as(
+    SELECT logs.ip_address
+    , logs.user_login as gamer_name
+    , logs.user_event as game_event_name
+    , logs.datetime_iso8601 as game_event_utc
+    , city
+    , region
+    , country
+    , timezone as gamer_ltz_name
+    , CONVERT_TIMEZONE('UTC', timezone, logs.datetime_iso8601) as game_event_ltz
+    , dayname(game_event_ltz) as DOW_NAME,
+    TOD_NAME
+    from AGS_GAME_AUDIENCE.RAW.LOGS logs
+    JOIN IPINFO_GEOLOC.demo.location loc 
+    ON IPINFO_GEOLOC.public.TO_JOIN_KEY(logs.ip_address) = loc.join_key
+    AND IPINFO_GEOLOC.public.TO_INT(logs.ip_address) 
+    BETWEEN start_ip_int AND end_ip_int
+    join time_of_day_lu
+    ON DATE_PART(HOUR, logs.datetime_iso8601) = time_of_day_lu.hour
+);
+
+select * from ags_game_audience.enhanced.logs_enhanced;
+
+-- goal: to automate the movement of data from an external file to loading it in an enhanced table
+-- 1. trunc & reload the table
+-- remove rows from the table
+truncate table ags_game_audience.enhanced.LOGS_ENHANCED;
+
+--then we put them all back in
+INSERT INTO ags_game_audience.enhanced.LOGS_ENHANCED (
+SELECT logs.ip_address 
+, logs.user_login as GAMER_NAME
+, logs.user_event as GAME_EVENT_NAME
+, logs.datetime_iso8601 as GAME_EVENT_UTC
+, city
+, region
+, country
+, timezone as GAMER_LTZ_NAME
+, CONVERT_TIMEZONE( 'UTC',timezone,logs.datetime_iso8601) as game_event_ltz
+, DAYNAME(game_event_ltz) as DOW_NAME
+, TOD_NAME
+from ags_game_audience.raw.LOGS logs
+JOIN ipinfo_geoloc.demo.location loc 
+ON ipinfo_geoloc.public.TO_JOIN_KEY(logs.ip_address) = loc.join_key
+AND ipinfo_geoloc.public.TO_INT(logs.ip_address) 
+BETWEEN start_ip_int AND end_ip_int
+JOIN ags_game_audience.raw.TIME_OF_DAY_LU tod
+ON HOUR(game_event_ltz) = tod.hour);
+
+-- 2. clone the table to save this version as a backup (BU stands for Back Up). Database cloning would happen every night
+create table ags_game_audience.enhanced.LOGS_ENHANCED_BU 
+clone ags_game_audience.enhanced.LOGS_ENHANCED;
+select * from ags_game_audience.enhanced.LOGS_ENHANCED_BU;
+
+-- 3. SQL merge = compare new records to already loaded ones & do different things based on what you learn by doing the 
+-- comparison
+-- To define a very simple merge, we'll first figure out:
+-- Where our rows are coming from = our SOURCE. (RAW.LOGS)
+-- Where we want to load our rows to = our TARGET.  (ENHANCED.LOGS_ENHANCED)
+-- We want to add any new rows we find in the source. So we need to figure out which rows are new. 
+MERGE INTO ENHANCED.LOGS_ENHANCED e
+USING RAW.LOGS r
+ON r.user_login = e.GAMER_NAME
+AND r.datetime_iso8601 = e.GAME_EVENT_UTC
+AND r.user_event = e.GAME_EVENT_NAME
+WHEN MATCHED THEN
+UPDATE SET IP_ADDRESS = 'Hey I updated matching rows!';
+
+select * from ENHANCED.LOGS_ENHANCED;
+
+-- we just overwrote all the IP addresses. alter table from previous one
+alter table ENHANCED.LOGS_ENHANCED rename to ENHANCED.LOGS_ENHANCED_messed_up;
+alter table ags_game_audience.enhanced.LOGS_ENHANCED_BU rename to ENHANCED.LOGS_ENHANCED;
+
+MERGE INTO ENHANCED.LOGS_ENHANCED e
+USING (
+    SELECT logs.ip_address 
+    , logs.user_login as GAMER_NAME
+    , logs.user_event as GAME_EVENT_NAME
+    , logs.datetime_iso8601 as GAME_EVENT_UTC
+    , city
+    , region
+    , country
+    , timezone as GAMER_LTZ_NAME
+    , CONVERT_TIMEZONE( 'UTC',timezone,logs.datetime_iso8601) as game_event_ltz
+    , DAYNAME(game_event_ltz) as DOW_NAME
+    , TOD_NAME
+    from ags_game_audience.raw.LOGS logs
+    JOIN ipinfo_geoloc.demo.location loc 
+    ON ipinfo_geoloc.public.TO_JOIN_KEY(logs.ip_address) = loc.join_key
+    AND ipinfo_geoloc.public.TO_INT(logs.ip_address) 
+    BETWEEN start_ip_int AND end_ip_int
+    JOIN ags_game_audience.raw.TIME_OF_DAY_LU tod
+    ON HOUR(game_event_ltz) = tod.hour
+) r --we'll put our fancy select here
+ON r.GAMER_NAME = e.GAMER_NAME
+and r.GAME_EVENT_NAME = e.game_event_utc
+and r.GAME_EVENT_UTC = e.game_event_name
+WHEN NOT MATCHED THEN
+insert (IP_ADDRESS,
+	GAMER_NAME,
+	GAME_EVENT_NAME,
+	GAME_EVENT_UTC,
+	CITY,
+	REGION,
+	COUNTRY,
+	GAMER_LTZ_NAME,
+	GAME_EVENT_LTZ,
+	DOW_NAME,
+	TOD_NAME) --list of columns
+values (IP_ADDRESS,
+	GAMER_NAME,
+	GAME_EVENT_NAME,
+	GAME_EVENT_UTC,
+	CITY,
+	REGION,
+	COUNTRY,
+	GAMER_LTZ_NAME,
+	GAME_EVENT_LTZ,
+	DOW_NAME,
+	TOD_NAME);
+
+
+create or replace TABLE AGS_GAME_AUDIENCE.ENHANCED.LOGS_ENHANCED (
+	IP_ADDRESS,
+	GAMER_NAME,
+	GAME_EVENT_NAME,
+	GAME_EVENT_UTC,
+	CITY,
+	REGION,
+	COUNTRY,
+	GAMER_LTZ_NAME,
+	GAME_EVENT_LTZ,
+	DOW_NAME,
+	TOD_NAME 
+);
+
+-- created a task
+create or replace task AGS_GAME_AUDIENCE.RAW.LOAD_LOGS_ENHANCED
+	warehouse=COMPUTE_WH
+	schedule='5 minute'
+	as select 'hello';
+
+
+-- executing tasks
+use role accountadmin;
+--You have to run this grant or you won't be able to test your tasks while in SYSADMIN role
+--this is true even if SYSADMIN owns the task!!
+grant execute task on account to role SYSADMIN;
+
+use role sysadmin; 
+
+--Now you should be able to run the task, even if your role is set to SYSADMIN
+execute task AGS_GAME_AUDIENCE.RAW.LOAD_LOGS_ENHANCED;
+
+--the SHOW command might come in handy to look at the task 
+show tasks in account;
+
+--you can also look at any task more in depth using DESCRIBE
+describe task AGS_GAME_AUDIENCE.RAW.LOAD_LOGS_ENHANCED;
+
+-- manually run task using this 
+EXECUTE TASK AGS_GAME_AUDIENCE.RAW.LOAD_LOGS_ENHANCED;
+
+--Run the task a few times to see changes in the RUN HISTORY
+execute task AGS_GAME_AUDIENCE.RAW.LOAD_LOGS_ENHANCED;
+
+--make a note of how many rows you have in the table
+select count(*)
+from AGS_GAME_AUDIENCE.ENHANCED.LOGS_ENHANCED;
+
+-- modify the task to insert rows
+create or replace task AGS_GAME_AUDIENCE.RAW.LOAD_LOGS_ENHANCED
+	warehouse=COMPUTE_WH
+	schedule='5 minute'
+	as INSERT INTO AGS_GAME_AUDIENCE.ENHANCED.LOGS_ENHANCED 
+    (select logs.ip_address 
+, logs.user_login as GAMER_NAME
+, logs.user_event as GAME_EVENT_NAME
+, logs.datetime_iso8601 as GAME_EVENT_UTC
+, city
+, region
+, country
+, timezone as GAMER_LTZ_NAME
+, CONVERT_TIMEZONE( 'UTC',timezone,logs.datetime_iso8601) as game_event_ltz
+, DAYNAME(game_event_ltz) as DOW_NAME
+, TOD_NAME
+from ags_game_audience.raw.LOGS logs
+JOIN ipinfo_geoloc.demo.location loc 
+ON ipinfo_geoloc.public.TO_JOIN_KEY(logs.ip_address) = loc.join_key
+AND ipinfo_geoloc.public.TO_INT(logs.ip_address) 
+BETWEEN start_ip_int AND end_ip_int
+JOIN ags_game_audience.raw.TIME_OF_DAY_LU tod
+ON HOUR(game_event_ltz) = tod.hour);
+
+--Run the task to load more rows
+execute task AGS_GAME_AUDIENCE.RAW.LOAD_LOGS_ENHANCED;
+
+--check to see how many rows were added => more rows should have been added
+select count(*)
+from AGS_GAME_AUDIENCE.ENHANCED.LOGS_ENHANCED;
+
+--let's truncate so we can start the load over again
+truncate table AGS_GAME_AUDIENCE.ENHANCED.LOGS_ENHANCED;
+
+select * from AGS_GAME_AUDIENCE.ENHANCED.LOGS_ENHANCED;
+
+-- modify task to be an insert merge
+create or replace task AGS_GAME_AUDIENCE.RAW.LOAD_LOGS_ENHANCED
+  warehouse = COMPUTE_WH
+  schedule  = '5 minute'
+as
+merge into AGS_GAME_AUDIENCE.ENHANCED.LOGS_ENHANCED t
+using (
+  with base as (
+    select
+      logs.ip_address,
+      logs.user_login as gamer_name,
+      logs.user_event as game_event_name,
+      logs.datetime_iso8601 as game_event_utc,
+      loc.city,
+      loc.region,
+      loc.country,
+      loc.timezone as gamer_ltz_name,
+      convert_timezone('UTC', loc.timezone, logs.datetime_iso8601) as game_event_ltz,
+      dayname(convert_timezone('UTC', loc.timezone, logs.datetime_iso8601)) as dow_name,
+      hour(convert_timezone('UTC', loc.timezone, logs.datetime_iso8601)) as hour_ltz
+    from ags_game_audience.raw.logs logs
+    join ipinfo_geoloc.demo.location loc
+      on ipinfo_geoloc.public.to_join_key(logs.ip_address) = loc.join_key
+     and ipinfo_geoloc.public.to_int(logs.ip_address)
+         between start_ip_int and end_ip_int
+  )
+  select
+    b.ip_address,
+    b.gamer_name,
+    b.game_event_name,
+    b.game_event_utc,
+    b.city,
+    b.region,
+    b.country,
+    b.gamer_ltz_name,
+    b.game_event_ltz,
+    b.dow_name,
+    tod.tod_name
+  from base b
+  join ags_game_audience.raw.time_of_day_lu tod
+    on b.hour_ltz = tod.hour
+) s
+on  t.ip_address       = s.ip_address
+and t.gamer_name       = s.gamer_name
+and t.game_event_name  = s.game_event_name
+and t.game_event_utc   = s.game_event_utc
+when not matched then insert (
+  ip_address,
+  gamer_name,
+  game_event_name,
+  game_event_utc,
+  city,
+  region,
+  country,
+  gamer_ltz_name,
+  game_event_ltz,
+  dow_name,
+  tod_name
+) values (
+  s.ip_address,
+  s.gamer_name,
+  s.game_event_name,
+  s.game_event_utc,
+  s.city,
+  s.region,
+  s.country,
+  s.gamer_ltz_name,
+  s.game_event_ltz,
+  s.dow_name,
+  s.tod_name
+);
+
+-- we want to create a new pipeline
+-- 1. create a new table called PL_GAME_LOGS that should have same structure as GAME_LOGS table
+-- calling it PL_GAME_LOGS bc it serves same function as GAME_LOGS table but is created for pipeline purposes
+create or replace TABLE AGS_GAME_AUDIENCE.RAW.PL_GAME_LOGS (
+	RAW_LOG VARIANT
+);
+
+-- load file into table
+copy into AGS_GAME_AUDIENCE.RAW.PL_GAME_LOGS
+from @uni_kishore_pipeline
+file_format = (format_name = FF_JSON_LOGS);
+
+-- check how many rows 
+select * from AGS_GAME_AUDIENCE.RAW.PL_GAME_LOGS; 
+
+-- if no new files are loaded in the stage, no more new files would be loaded in table via COPY INTO command
+
+-- 2. create a task that runs every 10 mins to load new files 
+create or replace task AGS_GAME_AUDIENCE.RAW.GET_NEW_FILES
+	warehouse=COMPUTE_WH
+	schedule='10 minute'
+	as copy into AGS_GAME_AUDIENCE.RAW.PL_GAME_LOGS
+from @uni_kishore_pipeline
+file_format = (format_name = FF_JSON_LOGS);
+
+execute task AGS_GAME_AUDIENCE.RAW.GET_NEW_FILES;
+
+
+-- 3. create JSON parsing view for splitting the raw_log from PL_GAME_LOGS into a table with columns
+create view PL_LOGS as
+    select RAW_LOG:ip_address::text as IP_ADDRESS,
+        RAW_LOG:user_event::text as USER_EVENT,
+        RAW_LOG:user_login::text as USER_LOGIN,
+        RAW_LOG:datetime_iso8601::TIMESTAMP as DATETIME_ISO8601,
+        raw_log
+        from AGS_GAME_AUDIENCE.RAW.PL_GAME_LOGS
+        where RAW_LOG:agent::text is null;
+
+select * from pl_logs;
+
+-- 4. modify merge task to use new pipeline versions
+-- destination table (LOGS_ENHANCED) isn't changing. only parsing view has been changed from LOGS to PL_LOGS
+-- The source stage is now UNI_KISHORE_PIPELINE instead of UNI_KISHORE.
+-- The raw table being loaded is now PL_GAME_LOGS instead of GAME_LOGS. 
+-- The original JSON-parsing view of LOGS has been replaced by PL_LOGS. 
+-- The destination table has not changed. It should still be LOGS_ENHANCED.
+
+create or replace task AGS_GAME_AUDIENCE.RAW.LOAD_LOGS_ENHANCED
+	warehouse=COMPUTE_WH
+	schedule='5 minute'
+	as merge into AGS_GAME_AUDIENCE.ENHANCED.LOGS_ENHANCED t
+using (
+  with base as (
+    select
+      logs.ip_address,
+      logs.user_login as gamer_name,
+      logs.user_event as game_event_name,
+      logs.datetime_iso8601 as game_event_utc,
+      loc.city,
+      loc.region,
+      loc.country,
+      loc.timezone as gamer_ltz_name,
+      convert_timezone('UTC', loc.timezone, logs.datetime_iso8601) as game_event_ltz,
+      dayname(convert_timezone('UTC', loc.timezone, logs.datetime_iso8601)) as dow_name,
+      hour(convert_timezone('UTC', loc.timezone, logs.datetime_iso8601)) as hour_ltz
+    from ags_game_audience.raw.pl_logs logs
+    join ipinfo_geoloc.demo.location loc
+      on ipinfo_geoloc.public.to_join_key(logs.ip_address) = loc.join_key
+     and ipinfo_geoloc.public.to_int(logs.ip_address)
+         between start_ip_int and end_ip_int
+  )
+  select
+    b.ip_address,
+    b.gamer_name,
+    b.game_event_name,
+    b.game_event_utc,
+    b.city,
+    b.region,
+    b.country,
+    b.gamer_ltz_name,
+    b.game_event_ltz,
+    b.dow_name,
+    tod.tod_name
+  from base b
+  join ags_game_audience.raw.time_of_day_lu tod
+    on b.hour_ltz = tod.hour
+) s
+on  t.ip_address       = s.ip_address
+and t.gamer_name       = s.gamer_name
+and t.game_event_name  = s.game_event_name
+and t.game_event_utc   = s.game_event_utc
+when not matched then insert (
+  ip_address,
+  gamer_name,
+  game_event_name,
+  game_event_utc,
+  city,
+  region,
+  country,
+  gamer_ltz_name,
+  game_event_ltz,
+  dow_name,
+  tod_name
+) values (
+  s.ip_address,
+  s.gamer_name,
+  s.game_event_name,
+  s.game_event_utc,
+  s.city,
+  s.region,
+  s.country,
+  s.gamer_ltz_name,
+  s.game_event_ltz,
+  s.dow_name,
+  s.tod_name
+);
+
+execute task AGS_GAME_AUDIENCE.RAW.LOAD_LOGS_ENHANCED;
+
+select * from logs_enhanced;
+
+-- before we test our new pipeline, TRUNCATE the target table ENHANCED.LOGS_ENHANCED so that we don't have the rows from our previous pipeline. Starting with zero rows gives us an easier way to check that our new processes work the way we intend. 
+truncate table ENHANCED.LOGS_ENHANCED;
+select * from ENHANCED.LOGS_ENHANCED;
+
+-- current process:
+-- Step 1 TASK (invisible to you, but running every 5 minutes)
+-- Step 2 TASK that will load the new files into the raw table every 5 minutes (as soon as we turn it on).
+-- Step 3 VIEW that is kind of boring but it does some light transformation (JSON-parsing) work for us.  
+-- Step 4 TASK  that will load the new rows into the enhanced table every 5 minutes (as soon as we turn it on).
+
+-- turn on the task
+--Turning on a task is done with a RESUME command
+alter task AGS_GAME_AUDIENCE.RAW.GET_NEW_FILES resume;
+alter task AGS_GAME_AUDIENCE.RAW.LOAD_LOGS_ENHANCED resume;
+
+--Turning OFF a task is done with a SUSPEND command
+alter task AGS_GAME_AUDIENCE.RAW.GET_NEW_FILES suspend;
+alter task AGS_GAME_AUDIENCE.RAW.LOAD_LOGS_ENHANCED suspend;
+
+-- STEP 1: Check the number of files in the stage, and multiply by 10. This is how many rows you should be expecting. 
+--STEP 2: The GET_NEW_FILES task grabs files from the UNI_KISHORE_PIPELINE stage and loads them into PL_GAME_LOGS. How many rows are in PL_GAME_LOGS? 
+--STEP 3: The PL_LOGS view normalizes PL_GAME_LOGS without moving the data. Even though there are some filters in the view, we don't expect to lose any rows. How many rows are in PL_LOGS?
+--STEP 4: The LOAD_LOGS_ENHANCED task uses the PL_LOGS view and 3 tables to enhance the data. We don't expect to lose any rows. How many rows are in LOGS_ENHANCED?
+
+-- Lets tally
+--Step 1 - how many files in the bucket?
+list @AGS_GAME_AUDIENCE.RAW.UNI_KISHORE_PIPELINE;
+
+--Step 2 - number of rows in raw table (should be file count x 10)
+select count(*) from AGS_GAME_AUDIENCE.RAW.PL_GAME_LOGS;
+
+--Step 3 - number of rows in raw view (should be file count x 10)
+select count(*) from AGS_GAME_AUDIENCE.RAW.PL_LOGS;
+
+--Step 4 - number of rows in enhanced table (should be file count x 10 but fewer rows is okay because not all IP addresses are available from the IPInfo share)
+select count(*) from AGS_GAME_AUDIENCE.ENHANCED.LOGS_ENHANCED;
+
+-- adding serverless compute to use 1-2 threads of another compute resource that's already running
+use role accountadmin;
+grant EXECUTE MANAGED TASK on account to SYSADMIN;
+
+--switch back to sysadmin
+use role sysadmin;
+
+-- prevent task dependency by making GET_NEW_FILES run more frequently
+create or replace task AGS_GAME_AUDIENCE.RAW.GET_NEW_FILES
+	schedule='5 minute'
+    USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE='XSMALL'
+	as copy into AGS_GAME_AUDIENCE.RAW.PL_GAME_LOGS
+from @uni_kishore_pipeline
+file_format = (format_name = FF_JSON_LOGS);
+
+--Remove the SCHEDULE property and have LOAD_LOGS_ENHANCED run each time GET_NEW_FILES completes
+create or replace task AGS_GAME_AUDIENCE.RAW.LOAD_LOGS_ENHANCED
+	USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE='XSMALL'
+	after AGS_GAME_AUDIENCE.RAW.GET_NEW_FILES
+	as merge into AGS_GAME_AUDIENCE.ENHANCED.LOGS_ENHANCED t
+using (
+  with base as (
+    select
+      logs.ip_address,
+      logs.user_login as gamer_name,
+      logs.user_event as game_event_name,
+      logs.datetime_iso8601 as game_event_utc,
+      loc.city,
+      loc.region,
+      loc.country,
+      loc.timezone as gamer_ltz_name,
+      convert_timezone('UTC', loc.timezone, logs.datetime_iso8601) as game_event_ltz,
+      dayname(convert_timezone('UTC', loc.timezone, logs.datetime_iso8601)) as dow_name,
+      hour(convert_timezone('UTC', loc.timezone, logs.datetime_iso8601)) as hour_ltz
+    from ags_game_audience.raw.pl_logs logs
+    join ipinfo_geoloc.demo.location loc
+      on ipinfo_geoloc.public.to_join_key(logs.ip_address) = loc.join_key
+     and ipinfo_geoloc.public.to_int(logs.ip_address)
+         between start_ip_int and end_ip_int
+  )
+  select
+    b.ip_address,
+    b.gamer_name,
+    b.game_event_name,
+    b.game_event_utc,
+    b.city,
+    b.region,
+    b.country,
+    b.gamer_ltz_name,
+    b.game_event_ltz,
+    b.dow_name,
+    tod.tod_name
+  from base b
+  join ags_game_audience.raw.time_of_day_lu tod
+    on b.hour_ltz = tod.hour
+) s
+on  t.ip_address       = s.ip_address
+and t.gamer_name       = s.gamer_name
+and t.game_event_name  = s.game_event_name
+and t.game_event_utc   = s.game_event_utc
+when not matched then insert (
+  ip_address,
+  gamer_name,
+  game_event_name,
+  game_event_utc,
+  city,
+  region,
+  country,
+  gamer_ltz_name,
+  game_event_ltz,
+  dow_name,
+  tod_name
+) values (
+  s.ip_address,
+  s.gamer_name,
+  s.game_event_name,
+  s.game_event_utc,
+  s.city,
+  s.region,
+  s.country,
+  s.gamer_ltz_name,
+  s.game_event_ltz,
+  s.dow_name,
+  s.tod_name
+);
+
+
+-- 1. add some file metadata columns to the load so we have a record of what files are loaded when
+-- 2. move the logic from the PL_LOGs view into the same SELECT. (fewer pieces to maintain).
+-- 3. create a new target table to accommodate the output of the new select
+-- 4. when the new select that matches the new target table, put it into a new COPY INTO statement. 
+-- 5. after you have the new COPY INTO, put it into an Event-Driven Pipeline (instead of a task-based Time-Driven Pipeline)
+
+-- step 1: add file metadata columns to the load
+SELECT 
+    METADATA$FILENAME as log_file_name --new metadata column
+  , METADATA$FILE_ROW_NUMBER as log_file_row_id --new metadata column
+  , current_timestamp(0) as load_ltz --new local time of load
+  , get($1,'datetime_iso8601')::timestamp_ntz as DATETIME_ISO8601
+  , get($1,'user_event')::text as USER_EVENT
+  , get($1,'user_login')::text as USER_LOGIN
+  , get($1,'ip_address')::text as IP_ADDRESS    
+  FROM @AGS_GAME_AUDIENCE.RAW.UNI_KISHORE_PIPELINE
+  (file_format => 'ff_json_logs');
+
+  -- step 2 & 3: create a new target table to match select
+  create or replace table AGS_GAME_AUDIENCE.RAW.ED_PIPELINE_LOGS(
+    LOG_FILE_NAME VARCHAR(100),
+    LOG_FILE_ROW_ID NUMBER(18,0),
+    LOAD_LTZ TIMESTAMP_LTZ(0),
+    DATETIME_ISO8601 TIMESTAMP_NTZ(9),
+    USER_EVENT VARCHAR(100),
+    USER_LOGIN VARCHAR(100),
+    IP_ADDRESS VARCHAR(100)
+  )
+
+  -- create new copy into for new select statements table
+truncate table ED_PIPELINE_LOGS;
+
+-- step 4: reload the table using your COPY INTO
+COPY INTO ED_PIPELINE_LOGS
+FROM (
+    SELECT 
+    METADATA$FILENAME as log_file_name 
+  , METADATA$FILE_ROW_NUMBER as log_file_row_id 
+  , current_timestamp(0) as load_ltz 
+  , get($1,'datetime_iso8601')::timestamp_ntz as DATETIME_ISO8601
+  , get($1,'user_event')::text as USER_EVENT
+  , get($1,'user_login')::text as USER_LOGIN
+  , get($1,'ip_address')::text as IP_ADDRESS    
+  FROM @AGS_GAME_AUDIENCE.RAW.UNI_KISHORE_PIPELINE
+)
+file_format = (format_name = ff_json_logs);
+
+
+-- create snowpipe
+CREATE OR REPLACE PIPE PIPE_GET_NEW_FILES
+auto_ingest=true
+aws_sns_topic='arn:aws:sns:us-west-2:321463406630:dngw_topic'
+AS 
+COPY INTO ED_PIPELINE_LOGS
+FROM (
+    SELECT 
+    METADATA$FILENAME as log_file_name 
+  , METADATA$FILE_ROW_NUMBER as log_file_row_id 
+  , current_timestamp(0) as load_ltz 
+  , get($1,'datetime_iso8601')::timestamp_ntz as DATETIME_ISO8601
+  , get($1,'user_event')::text as USER_EVENT
+  , get($1,'user_login')::text as USER_LOGIN
+  , get($1,'ip_address')::text as IP_ADDRESS    
+  FROM @AGS_GAME_AUDIENCE.RAW.UNI_KISHORE_PIPELINE
+)
+file_format = (format_name = ff_json_logs);
+
+-- truncate LOGS_ENHANCED table
+truncate table LOGS_ENHANCED;
+
+select * from LOGS_ENHANCED;
+
+-- update load_logs_enhanced task to load from ED_PIPELINE_LOGS 
+create or replace task AGS_GAME_AUDIENCE.RAW.LOAD_LOGS_ENHANCED
+	USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE='XSMALL'
+	schedule = '5 minute'
+	as merge into AGS_GAME_AUDIENCE.ENHANCED.LOGS_ENHANCED t
+using (
+  with base as (
+    select
+      logs.ip_address,
+      logs.user_login as gamer_name,
+      logs.user_event as game_event_name,
+      logs.datetime_iso8601 as game_event_utc,
+      loc.city,
+      loc.region,
+      loc.country,
+      loc.timezone as gamer_ltz_name,
+      convert_timezone('UTC', loc.timezone, logs.datetime_iso8601) as game_event_ltz,
+      dayname(convert_timezone('UTC', loc.timezone, logs.datetime_iso8601)) as dow_name,
+      hour(convert_timezone('UTC', loc.timezone, logs.datetime_iso8601)) as hour_ltz
+    from ags_game_audience.raw.ED_PIPELINE_LOGS logs
+    join ipinfo_geoloc.demo.location loc
+      on ipinfo_geoloc.public.to_join_key(logs.ip_address) = loc.join_key
+     and ipinfo_geoloc.public.to_int(logs.ip_address)
+         between start_ip_int and end_ip_int
+  )
+  select
+    b.ip_address,
+    b.gamer_name,
+    b.game_event_name,
+    b.game_event_utc,
+    b.city,
+    b.region,
+    b.country,
+    b.gamer_ltz_name,
+    b.game_event_ltz,
+    b.dow_name,
+    tod.tod_name
+  from base b
+  join ags_game_audience.raw.time_of_day_lu tod
+    on b.hour_ltz = tod.hour
+) s
+on  t.ip_address       = s.ip_address
+and t.gamer_name       = s.gamer_name
+and t.game_event_name  = s.game_event_name
+and t.game_event_utc   = s.game_event_utc
+when not matched then insert (
+  ip_address,
+  gamer_name,
+  game_event_name,
+  game_event_utc,
+  city,
+  region,
+  country,
+  gamer_ltz_name,
+  game_event_ltz,
+  dow_name,
+  tod_name
+) values (
+  s.ip_address,
+  s.gamer_name,
+  s.game_event_name,
+  s.game_event_utc,
+  s.city,
+  s.region,
+  s.country,
+  s.gamer_ltz_name,
+  s.game_event_ltz,
+  s.dow_name,
+  s.tod_name
+);
+
+-- to check if pipe is running
+select parse_json(SYSTEM$PIPE_STATUS( 'ags_game_audience.raw.PIPE_GET_NEW_FILES' ));
+
+-- create a stream to make it more event driven & implement change data capture
+create or replace stream ags_game_audience.raw.ed_cdc_stream 
+on table AGS_GAME_AUDIENCE.RAW.ED_PIPELINE_LOGS;
+
+--look at the stream you created
+show streams;
+
+--check to see if any changes are pending (expect FALSE the first time you run it)
+--after the Snowpipe loads a new file, expect to see TRUE
+select system$stream_has_data('ed_cdc_stream');
+
+-- to view our stream data:
+--query the stream
+select * 
+from ags_game_audience.raw.ed_cdc_stream; 
+
+--check to see if any changes are pending
+select system$stream_has_data('ed_cdc_stream');
+
+--if your stream remains empty for more than 10 minutes, make sure your PIPE is running
+select SYSTEM$PIPE_STATUS('PIPE_GET_NEW_FILES');
+
+--if you need to pause or unpause your pipe
+--alter pipe PIPE_GET_NEW_FILES set pipe_execution_paused = true;
+--alter pipe PIPE_GET_NEW_FILES set pipe_execution_paused = false;
+
+-- stream will return every single initial row in the table
+create or replace stream ags_game_audience.raw.ed_cdc_stream on table AGS_GAME_AUDIENCE.RAW.ED_PIPELINE_LOGS SHOW_INITIAL_ROWS = TRUE;
+
+-- now the stream is loaded with data
+-- use the records in our STREAM to insert new records into the LOGS_ENHANCED table. This is more sophisticated than using a MERGE that looks at EVERY row in our source table. 
+
+--make a note of how many rows are in the stream
+select * 
+from ags_game_audience.raw.ed_cdc_stream; 
+ 
+--process the stream by using the rows in a merge 
+MERGE INTO AGS_GAME_AUDIENCE.ENHANCED.LOGS_ENHANCED e
+USING (
+        SELECT cdc.ip_address 
+        , cdc.user_login as GAMER_NAME
+        , cdc.user_event as GAME_EVENT_NAME
+        , cdc.datetime_iso8601 as GAME_EVENT_UTC
+        , city
+        , region
+        , country
+        , timezone as GAMER_LTZ_NAME
+        , CONVERT_TIMEZONE( 'UTC',timezone,cdc.datetime_iso8601) as game_event_ltz
+        , DAYNAME(game_event_ltz) as DOW_NAME
+        , TOD_NAME
+        from ags_game_audience.raw.ed_cdc_stream cdc
+        JOIN ipinfo_geoloc.demo.location loc 
+        ON ipinfo_geoloc.public.TO_JOIN_KEY(cdc.ip_address) = loc.join_key
+        AND ipinfo_geoloc.public.TO_INT(cdc.ip_address) 
+        BETWEEN start_ip_int AND end_ip_int
+        JOIN AGS_GAME_AUDIENCE.RAW.TIME_OF_DAY_LU tod
+        ON HOUR(game_event_ltz) = tod.hour
+      ) r
+ON r.GAMER_NAME = e.GAMER_NAME
+AND r.GAME_EVENT_UTC = e.GAME_EVENT_UTC
+AND r.GAME_EVENT_NAME = e.GAME_EVENT_NAME 
+WHEN NOT MATCHED THEN 
+INSERT (IP_ADDRESS, GAMER_NAME, GAME_EVENT_NAME
+        , GAME_EVENT_UTC, CITY, REGION
+        , COUNTRY, GAMER_LTZ_NAME, GAME_EVENT_LTZ
+        , DOW_NAME, TOD_NAME)
+        VALUES
+        (IP_ADDRESS, GAMER_NAME, GAME_EVENT_NAME
+        , GAME_EVENT_UTC, CITY, REGION
+        , COUNTRY, GAMER_LTZ_NAME, GAME_EVENT_LTZ
+        , DOW_NAME, TOD_NAME);
+ 
+--Did all the rows from the stream disappear? 
+select * 
+from ags_game_audience.raw.ed_cdc_stream; 
+
+-- now that we have a pipe & stream in place, we need a task at the end that pulls new data from the STREAM, instead of from the RAW data table. We can use the MERGE statement we just tested
+--Create a new task that uses the MERGE you just tested
+create or replace task AGS_GAME_AUDIENCE.RAW.CDC_LOAD_LOGS_ENHANCED
+	USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE='XSMALL'
+	SCHEDULE = '5 minutes'
+	as 
+MERGE INTO AGS_GAME_AUDIENCE.ENHANCED.LOGS_ENHANCED e
+USING (
+        SELECT cdc.ip_address 
+        , cdc.user_login as GAMER_NAME
+        , cdc.user_event as GAME_EVENT_NAME
+        , cdc.datetime_iso8601 as GAME_EVENT_UTC
+        , city
+        , region
+        , country
+        , timezone as GAMER_LTZ_TIME
+        , CONVERT_TIMEZONE( 'UTC',timezone,cdc.datetime_iso8601) as game_event_ltz
+        , DAYNAME(game_event_ltz) as DOW_NAME
+        , TOD_NAME
+        from ags_game_audience.raw.ed_cdc_stream cdc
+        JOIN ipinfo_geoloc.demo.location loc 
+        ON ipinfo_geoloc.public.TO_JOIN_KEY(cdc.ip_address) = loc.join_key
+        AND ipinfo_geoloc.public.TO_INT(cdc.ip_address) 
+        BETWEEN start_ip_int AND end_ip_int
+        JOIN AGS_GAME_AUDIENCE.RAW.TIME_OF_DAY_LU tod
+        ON HOUR(game_event_ltz) = tod.hour
+      ) r
+ON r.GAMER_NAME = e.GAMER_NAME
+AND r.GAME_EVENT_UTC = e.GAME_EVENT_UTC
+AND r.GAME_EVENT_NAME = e.GAME_EVENT_NAME 
+WHEN NOT MATCHED THEN 
+INSERT (IP_ADDRESS, GAMER_NAME, GAME_EVENT_NAME
+        , GAME_EVENT_UTC, CITY, REGION
+        , COUNTRY, GAMER_LTZ_TIME, GAME_EVENT_LTZ
+        , DOW_NAME, TOD_NAME)
+        VALUES
+        (IP_ADDRESS, GAMER_NAME, GAME_EVENT_NAME
+        , GAME_EVENT_UTC, CITY, REGION
+        , COUNTRY, GAMER_LTZ_TIME, GAME_EVENT_LTZ
+        , DOW_NAME, TOD_NAME);
+        
+--Resume the task so it is running
+alter task AGS_GAME_AUDIENCE.RAW.CDC_LOAD_LOGS_ENHANCED resume;
+
+-- to make it more event driven, add a WHEN clause to the TASK that checks the STREAM. It will still try to run every 5 minutes, but if nothing has changed, it won't continue running. 
+-- Add STREAM dependency logic to the TASK header and replace the task. 
+
+-- Lets perform some aggregates to the data 
+-- Create a SCHEMA named CURATED in the AGS_GAME_AUDIENCE database.
+-- Make sure the schema is owned by SYSADMIN.
+create schema CURATED;
